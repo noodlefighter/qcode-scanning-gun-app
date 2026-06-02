@@ -6,6 +6,7 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
+import 'package:path_provider/path_provider.dart';
 
 const Object _unset = Object();
 
@@ -29,7 +30,8 @@ extension AppRoleLabel on AppRole {
         AppRole.receiver => 'receiver',
       };
 
-  static AppRole fromWireName(String? value, {AppRole fallback = AppRole.receiver}) {
+  static AppRole fromWireName(String? value,
+      {AppRole fallback = AppRole.receiver}) {
     switch ((value ?? '').trim().toLowerCase()) {
       case 'scanner':
         return AppRole.scanner;
@@ -52,7 +54,8 @@ extension ScanModeLabel on ScanMode {
         ScanMode.qr => 'qr',
       };
 
-  static ScanMode fromWireName(String? value, {ScanMode fallback = ScanMode.qr}) {
+  static ScanMode fromWireName(String? value,
+      {ScanMode fallback = ScanMode.qr}) {
     switch ((value ?? '').trim()) {
       case 'oneD':
         return ScanMode.oneD;
@@ -80,7 +83,11 @@ String _joinPath(String a, String b) {
   return '$a${Platform.pathSeparator}$b';
 }
 
-String _appConfigDirectory() {
+Future<String> _appConfigDirectory() async {
+  if (Platform.isAndroid || Platform.isIOS || Platform.isMacOS) {
+    final directory = await getApplicationSupportDirectory();
+    return _joinPath(directory.path, 'qcode-scan-gun');
+  }
   if (Platform.isWindows) {
     final base = Platform.environment['APPDATA'] ??
         Platform.environment['USERPROFILE'] ??
@@ -91,7 +98,8 @@ String _appConfigDirectory() {
   return _joinPath(_joinPath(home, '.config'), 'qcode-scan-gun');
 }
 
-File _appConfigFile() => File(_joinPath(_appConfigDirectory(), 'config.json'));
+Future<File> _appConfigFile() async =>
+    File(_joinPath(await _appConfigDirectory(), 'config.json'));
 
 String _defaultDeviceName() {
   final hostname = Platform.localHostname;
@@ -110,7 +118,7 @@ List<BarcodeFormat> _formatsForScanMode(ScanMode mode) {
         BarcodeFormat.codabar,
         BarcodeFormat.ean8,
         BarcodeFormat.ean13,
-        BarcodeFormat.itf,
+        BarcodeFormat.itf14,
         BarcodeFormat.upcA,
         BarcodeFormat.upcE,
       ];
@@ -152,9 +160,10 @@ class AppConfig {
         json['scanMode'] as String?,
         fallback: ScanMode.qr,
       ),
-      selectedReceiverId: (json['selectedReceiverId'] as String?)?.trim().isNotEmpty == true
-          ? json['selectedReceiverId'] as String
-          : null,
+      selectedReceiverId:
+          (json['selectedReceiverId'] as String?)?.trim().isNotEmpty == true
+              ? json['selectedReceiverId'] as String
+              : null,
     );
   }
 
@@ -211,7 +220,8 @@ class PeerDevice {
     final scanModes = <ScanMode>{};
     if (scanModesRaw is List) {
       for (final item in scanModesRaw) {
-        scanModes.add(ScanModeLabel.fromWireName(item?.toString(), fallback: ScanMode.qr));
+        scanModes.add(ScanModeLabel.fromWireName(item?.toString(),
+            fallback: ScanMode.qr));
       }
     }
     return PeerDevice(
@@ -220,9 +230,12 @@ class PeerDevice {
           ? json['deviceName'] as String
           : sender.address,
       role: AppRoleLabel.fromWireName(json['role'] as String?),
-      address: sender.address,
+      address: (json['httpHost'] as String?)?.trim().isNotEmpty == true
+          ? json['httpHost'] as String
+          : sender.address,
       httpPort: (json['httpPort'] as num?)?.toInt(),
-      platformName: (json['platformName'] as String?) ?? Platform.operatingSystem,
+      platformName:
+          (json['platformName'] as String?) ?? Platform.operatingSystem,
       scanModes: scanModes,
       lastSeen: DateTime.now(),
     );
@@ -287,19 +300,39 @@ class ReceiverServer {
   HttpServer? _server;
 
   bool get isRunning => _server != null;
+  int? get boundPort => _server?.port;
 
   Future<void> start() async {
     if (_server != null) {
       return;
     }
-    final server = await HttpServer.bind(
-      InternetAddress.anyIPv4,
-      port,
-      shared: true,
-    );
+    HttpServer server;
+    try {
+      server = await HttpServer.bind(
+        InternetAddress.anyIPv4,
+        port,
+        shared: true,
+      );
+    } catch (error) {
+      final isPortInUse =
+          error is SocketException && error.osError?.errorCode == 98;
+      if (!isPortInUse) {
+        rethrow;
+      }
+      server = await HttpServer.bind(
+        InternetAddress.anyIPv4,
+        0,
+        shared: true,
+      );
+      onStatus('端口 $port 被占用，已切换到 ${server.port}');
+    }
     _server = server;
-    onStatus('接收服务已启动: ${server.address.address}:$port');
-    server.listen(_handleRequest, onError: (Object error, StackTrace stackTrace) {
+    onStatus('接收服务已启动: ${server.address.address}:${server.port}');
+    if (server.port != port) {
+      onStatus('接收服务实际端口: ${server.port}');
+    }
+    server.listen(_handleRequest,
+        onError: (Object error, StackTrace stackTrace) {
       onStatus('接收服务错误: $error');
     }, onDone: () {
       onStatus('接收服务已停止');
@@ -333,7 +366,9 @@ class ReceiverServer {
       }
 
       final body = await utf8.decoder.bind(request).join();
-      final decoded = body.isEmpty ? <String, dynamic>{} : jsonDecode(body) as Map<String, dynamic>;
+      final decoded = body.isEmpty
+          ? <String, dynamic>{}
+          : jsonDecode(body) as Map<String, dynamic>;
       await onScan(decoded);
       request.response
         ..statusCode = HttpStatus.ok
@@ -357,6 +392,7 @@ class DiscoveryService {
     required this.deviceName,
     required this.role,
     required this.httpPort,
+    required this.httpHost,
     required this.scanModes,
     required this.onPeer,
     required this.onStatus,
@@ -369,12 +405,14 @@ class DiscoveryService {
   final String deviceName;
   final AppRole role;
   final int? httpPort;
+  final String? httpHost;
   final Set<ScanMode> scanModes;
   final void Function(PeerDevice peer) onPeer;
   final void Function(String message) onStatus;
 
   RawDatagramSocket? _socket;
   Timer? _timer;
+  List<InternetAddress> _announceTargets = const <InternetAddress>[];
 
   bool get isRunning => _socket != null;
 
@@ -386,11 +424,11 @@ class DiscoveryService {
       InternetAddress.anyIPv4,
       discoveryPort,
       reuseAddress: true,
-      reusePort: true,
     );
     socket.broadcastEnabled = true;
     socket.listen(_handleEvent);
     _socket = socket;
+    _announceTargets = await _resolveBroadcastTargets();
     _timer = Timer.periodic(announceInterval, (_) => announce());
     announce();
     onStatus('局域网发现已启动: UDP $discoveryPort');
@@ -416,11 +454,17 @@ class DiscoveryService {
       'role': role.wireName,
       'platformName': Platform.operatingSystem,
       'httpPort': httpPort,
+      'httpHost': httpHost,
       'scanModes': scanModes.map((mode) => mode.wireName).toList(),
       'timestamp': DateTime.now().toUtc().toIso8601String(),
     };
     final bytes = Uint8List.fromList(utf8.encode(jsonEncode(payload)));
-    socket.send(bytes, InternetAddress('255.255.255.255'), discoveryPort);
+    final targets = _announceTargets.isEmpty
+        ? <InternetAddress>[InternetAddress('255.255.255.255')]
+        : _announceTargets;
+    for (final target in targets) {
+      socket.send(bytes, target, discoveryPort);
+    }
   }
 
   void _handleEvent(RawSocketEvent event) {
@@ -455,6 +499,36 @@ class DiscoveryService {
     } catch (_) {
       // Ignore malformed discovery packets.
     }
+  }
+
+  Future<List<InternetAddress>> _resolveBroadcastTargets() async {
+    final targets = <String>{'255.255.255.255'};
+    try {
+      final interfaces = await NetworkInterface.list(
+        includeLoopback: false,
+        type: InternetAddressType.IPv4,
+      );
+      for (final iface in interfaces) {
+        for (final address in iface.addresses) {
+          final broadcast = _directedBroadcastFor(address.address);
+          if (broadcast != null) {
+            targets.add(broadcast);
+          }
+        }
+      }
+    } catch (_) {
+      // Keep the limited broadcast fallback.
+    }
+    return targets.map(InternetAddress.new).toList(growable: false);
+  }
+
+  String? _directedBroadcastFor(String address) {
+    final parts = address.split('.');
+    if (parts.length != 4) {
+      return null;
+    }
+    final prefix = parts.take(3).join('.');
+    return '$prefix.255';
   }
 }
 
@@ -542,9 +616,10 @@ class AppController extends ChangeNotifier {
   }
 
   bool get receiverRunning => _receiverServer?.isRunning ?? false;
+  int get receiverHttpPort => _receiverServer?.boundPort ?? receiverServerPort;
 
   static Future<AppController> bootstrap() async {
-    final file = _appConfigFile();
+    final file = await _appConfigFile();
     AppConfig config;
     if (await file.exists()) {
       try {
@@ -560,25 +635,29 @@ class AppController extends ChangeNotifier {
       config: config,
       receiverServerPort: receiverPort,
     );
-    await controller._start();
+    unawaited(controller._start());
     return controller;
   }
 
   Future<void> _start() async {
     _loading = true;
     notifyListeners();
+    try {
+      await _applyRoleServices(restartDiscovery: false);
+      await _startDiscovery();
 
-    await _startDiscovery();
-    await _applyRoleServices();
+      _pruneTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        _prunePeers();
+      });
 
-    _pruneTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      _prunePeers();
-    });
-
-    _loading = false;
-    _ready = true;
-    _addStatus('已就绪');
-    notifyListeners();
+      _addStatus('已就绪');
+    } catch (error) {
+      _addStatus('启动失败: $error');
+    } finally {
+      _loading = false;
+      _ready = true;
+      notifyListeners();
+    }
   }
 
   Future<void> disposeAsync() async {
@@ -597,18 +676,21 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> _saveConfig() async {
-    final file = _appConfigFile();
+    final file = await _appConfigFile();
     await file.parent.create(recursive: true);
     const encoder = JsonEncoder.withIndent('  ');
     await file.writeAsString(encoder.convert(config.toJson()));
   }
 
   Future<void> _startDiscovery() async {
+    final advertiseHost =
+        role == AppRole.receiver ? await _resolveLanAddress() : null;
     final service = DiscoveryService(
       deviceId: deviceId,
       deviceName: deviceName,
       role: role,
-      httpPort: role == AppRole.receiver ? receiverServerPort : null,
+      httpPort: role == AppRole.receiver ? receiverHttpPort : null,
+      httpHost: advertiseHost,
       scanModes: <ScanMode>{ScanMode.oneD, ScanMode.qr},
       onPeer: _handlePeer,
       onStatus: _addStatus,
@@ -622,7 +704,7 @@ class AppController extends ChangeNotifier {
     await _startDiscovery();
   }
 
-  Future<void> _applyRoleServices() async {
+  Future<void> _applyRoleServices({bool restartDiscovery = true}) async {
     if (role == AppRole.receiver) {
       _receiverServer ??= ReceiverServer(
         port: receiverServerPort,
@@ -630,13 +712,15 @@ class AppController extends ChangeNotifier {
         onStatus: _addStatus,
       );
       await _receiverServer!.start();
-      _addStatus('输入器端已启用，监听端口 $receiverServerPort');
+      _addStatus('输入器端已启用，监听端口 $receiverHttpPort');
     } else {
       await _receiverServer?.stop();
       _receiverServer = null;
       _addStatus('扫码枪端已启用');
     }
-    await _restartDiscovery();
+    if (restartDiscovery) {
+      await _restartDiscovery();
+    }
     notifyListeners();
   }
 
@@ -753,10 +837,12 @@ class AppController extends ChangeNotifier {
     final format = (payload['format'] as String?)?.trim().isNotEmpty == true
         ? payload['format'] as String
         : 'unknown';
-    final mode = ScanModeLabel.fromWireName(payload['mode'] as String?, fallback: ScanMode.qr);
-    final source = (payload['sourceDevice'] as String?)?.trim().isNotEmpty == true
-        ? payload['sourceDevice'] as String
-        : 'unknown';
+    final mode = ScanModeLabel.fromWireName(payload['mode'] as String?,
+        fallback: ScanMode.qr);
+    final source =
+        (payload['sourceDevice'] as String?)?.trim().isNotEmpty == true
+            ? payload['sourceDevice'] as String
+            : 'unknown';
 
     final record = ScanRecord(
       text: text,
@@ -806,7 +892,8 @@ class AppController extends ChangeNotifier {
     try {
       final client = HttpClient();
       client.connectionTimeout = const Duration(seconds: 3);
-      final request = await client.postUrl(Uri.parse('http://${target.address}:${target.httpPort}/api/scan'));
+      final request = await client.postUrl(
+          Uri.parse('http://${target.address}:${target.httpPort}/api/scan'));
       request.headers.contentType = ContentType.json;
       request.write(jsonEncode(payload));
       final response = await request.close();
@@ -820,14 +907,17 @@ class AppController extends ChangeNotifier {
           format: formatName,
           source: target.deviceName,
           timestamp: DateTime.now(),
-          result: ok ? '已发送到 ${target.deviceName}' : '发送失败: ${response.statusCode}',
+          result:
+              ok ? '已发送到 ${target.deviceName}' : '发送失败: ${response.statusCode}',
           error: ok ? null : body,
         ),
       );
       if (_history.length > 50) {
         _history.removeRange(0, _history.length - 50);
       }
-      _addStatus(ok ? '扫描结果已发送: ${target.deviceName}' : '发送失败: ${response.statusCode}');
+      _addStatus(ok
+          ? '扫描结果已发送: ${target.deviceName}'
+          : '发送失败: ${response.statusCode}');
       notifyListeners();
     } catch (error) {
       _history.add(
@@ -1049,7 +1139,8 @@ class _StatusBadge extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
       decoration: BoxDecoration(
-        color: active ? scheme.primaryContainer : scheme.surfaceContainerHighest,
+        color:
+            active ? scheme.primaryContainer : scheme.surfaceContainerHighest,
         borderRadius: BorderRadius.circular(999),
       ),
       child: Text(label),
@@ -1069,8 +1160,9 @@ class _ScannerDashboard extends StatefulWidget {
 class _ScannerDashboardState extends State<_ScannerDashboard> {
   MobileScannerController? _cameraController;
   ScanMode? _cameraMode;
-  String _lastScan = '';
-  DateTime? _lastScanAt;
+  String? _pendingScanText;
+  String? _pendingScanFormat;
+  bool _sending = false;
 
   @override
   void initState() {
@@ -1081,7 +1173,7 @@ class _ScannerDashboardState extends State<_ScannerDashboard> {
   void _createCameraController() {
     _cameraMode = widget.controller.scanMode;
     _cameraController = MobileScannerController(
-      detectionSpeed: DetectionSpeed.noDuplicates,
+      detectionSpeed: DetectionSpeed.unrestricted,
       formats: _formatsForScanMode(widget.controller.scanMode),
     );
   }
@@ -1100,6 +1192,10 @@ class _ScannerDashboardState extends State<_ScannerDashboard> {
       _createCameraController();
     }
     final receiver = controller.selectedReceiver;
+    final receiverPeers = controller.peers.values
+        .where((peer) => peer.isReceiver)
+        .toList()
+      ..sort((a, b) => a.deviceName.compareTo(b.deviceName));
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
@@ -1129,23 +1225,50 @@ class _ScannerDashboardState extends State<_ScannerDashboard> {
                 const SizedBox(height: 16),
                 DropdownButtonFormField<String?>(
                   initialValue: receiver?.deviceId,
+                  isExpanded: true,
                   decoration: const InputDecoration(
                     labelText: '接收端',
                     border: OutlineInputBorder(),
                   ),
+                  selectedItemBuilder: (context) => [
+                    const DropdownMenuItem<String?>(
+                      value: null,
+                      child: Text(
+                        '自动选择',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    ...receiverPeers.map(
+                      (peer) => DropdownMenuItem<String?>(
+                        value: peer.deviceId,
+                        child: Text(
+                          peer.deviceName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ),
+                  ],
                   items: [
                     const DropdownMenuItem<String?>(
                       value: null,
-                      child: Text('自动选择'),
+                      child: Text(
+                        '自动选择',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
                     ),
-                    ...controller.peers.values
-                        .where((peer) => peer.isReceiver)
-                        .map(
-                          (peer) => DropdownMenuItem<String?>(
-                            value: peer.deviceId,
-                            child: Text('${peer.deviceName} · ${peer.address}:${peer.httpPort}'),
-                          ),
+                    ...receiverPeers.map(
+                      (peer) => DropdownMenuItem<String?>(
+                        value: peer.deviceId,
+                        child: Text(
+                          '${peer.deviceName} · ${peer.address}:${peer.httpPort}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                         ),
+                      ),
+                    ),
                   ],
                   onChanged: (value) => controller.selectReceiver(value),
                 ),
@@ -1161,31 +1284,101 @@ class _ScannerDashboardState extends State<_ScannerDashboard> {
         ),
         const SizedBox(height: 16),
         if (Platform.isAndroid)
-          AspectRatio(
-            aspectRatio: 3 / 4,
-            child: Card(
-              clipBehavior: Clip.antiAlias,
-              child: MobileScanner(
-                controller: _cameraController!,
-                fit: BoxFit.cover,
-                onDetect: (capture) {
-                  final barcode = capture.barcodes.firstOrNull;
-                  final raw = barcode?.rawValue?.trim();
-                  if (raw == null || raw.isEmpty) {
-                    return;
-                  }
-                  if (_lastScan == raw &&
-                      _lastScanAt != null &&
-                      DateTime.now().difference(_lastScanAt!) < const Duration(milliseconds: 900)) {
-                    return;
-                  }
-                  _lastScan = raw;
-                  _lastScanAt = DateTime.now();
-                  controller.sendScan(raw, formatName: barcode?.format.toString() ?? 'unknown');
-                  setState(() {});
-                },
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              AspectRatio(
+                aspectRatio: 16 / 9,
+                child: Card(
+                  clipBehavior: Clip.antiAlias,
+                  child: MobileScanner(
+                    controller: _cameraController!,
+                    fit: BoxFit.cover,
+                    onDetect: (capture) {
+                      final barcode = capture.barcodes.firstOrNull;
+                      final raw = barcode?.rawValue?.trim();
+                      if (raw == null || raw.isEmpty) {
+                        return;
+                      }
+                      final formatName =
+                          barcode?.format.toString() ?? 'unknown';
+                      if (_pendingScanText == raw &&
+                          _pendingScanFormat == formatName) {
+                        return;
+                      }
+                      setState(() {
+                        _pendingScanText = raw;
+                        _pendingScanFormat = formatName;
+                      });
+                    },
+                  ),
+                ),
               ),
-            ),
+              const SizedBox(height: 14),
+              Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SizedBox(
+                      width: 132,
+                      height: 132,
+                      child: FloatingActionButton.large(
+                        heroTag: 'scanner-send-button',
+                        onPressed: _sending || _pendingScanText == null
+                            ? null
+                            : () async {
+                                final text = _pendingScanText;
+                                final formatName =
+                                    _pendingScanFormat ?? 'unknown';
+                                if (text == null || text.isEmpty) {
+                                  return;
+                                }
+                                setState(() {
+                                  _sending = true;
+                                });
+                                await controller.sendScan(text,
+                                    formatName: formatName);
+                                if (!mounted) {
+                                  return;
+                                }
+                                setState(() {
+                                  _sending = false;
+                                });
+                              },
+                        child: _sending
+                            ? const SizedBox(
+                                width: 40,
+                                height: 40,
+                                child:
+                                    CircularProgressIndicator(strokeWidth: 3.5),
+                              )
+                            : const Icon(Icons.qr_code_scanner, size: 42),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: Colors.black.withValues(alpha: 0.48),
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 14, vertical: 8),
+                        child: Text(
+                          _sending
+                              ? '发送中...'
+                              : _pendingScanText == null
+                                  ? '对准二维码后按下按钮发送'
+                                  : '已识别，按下发送',
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(color: Colors.white),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
           )
         else
           const Card(
@@ -1215,7 +1408,8 @@ class _ScannerDashboardState extends State<_ScannerDashboard> {
                         (record) => ListTile(
                           dense: true,
                           contentPadding: EdgeInsets.zero,
-                          title: Text(record.text, maxLines: 1, overflow: TextOverflow.ellipsis),
+                          title: Text(record.text,
+                              maxLines: 1, overflow: TextOverflow.ellipsis),
                           subtitle: Text(
                             '${record.mode.label} · ${record.format} · ${record.timestamp}',
                           ),
@@ -1283,7 +1477,8 @@ class _ReceiverDashboardState extends State<_ReceiverDashboard> {
                   children: [
                     const Text(
                       '设备信息',
-                      style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
+                      style:
+                          TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
                     ),
                     const SizedBox(height: 12),
                     TextField(
@@ -1295,14 +1490,16 @@ class _ReceiverDashboardState extends State<_ReceiverDashboard> {
                       onSubmitted: (value) => controller.renameDevice(value),
                     ),
                     const SizedBox(height: 12),
-                    Text('局域网监听地址: ${localAddress ?? '自动选择网卡'}:${AppController.receiverPort}'),
+                    Text(
+                        '局域网监听地址: ${localAddress ?? '自动选择网卡'}:${controller.receiverHttpPort}'),
                     const SizedBox(height: 8),
                     const Text('HTTP 接口: POST /api/scan'),
                     const SizedBox(height: 8),
                     const Text('输入器端会将收到的文本复制到剪贴板并尝试粘贴到当前焦点窗口。'),
                     const SizedBox(height: 12),
                     ElevatedButton(
-                      onPressed: () => controller.renameDevice(_renameController.text),
+                      onPressed: () =>
+                          controller.renameDevice(_renameController.text),
                       child: const Text('保存设备名称'),
                     ),
                   ],
@@ -1318,7 +1515,8 @@ class _ReceiverDashboardState extends State<_ReceiverDashboard> {
                   children: [
                     const Text(
                       '在线设备',
-                      style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
+                      style:
+                          TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
                     ),
                     const SizedBox(height: 12),
                     if (controller.peers.isEmpty)
@@ -1338,7 +1536,8 @@ class _ReceiverDashboardState extends State<_ReceiverDashboard> {
                   children: [
                     const Text(
                       '最近输入',
-                      style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
+                      style:
+                          TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
                     ),
                     const SizedBox(height: 12),
                     if (controller.history.isEmpty)
@@ -1348,11 +1547,13 @@ class _ReceiverDashboardState extends State<_ReceiverDashboard> {
                             (record) => ListTile(
                               dense: true,
                               contentPadding: EdgeInsets.zero,
-                              title: Text(record.text, maxLines: 1, overflow: TextOverflow.ellipsis),
+                              title: Text(record.text,
+                                  maxLines: 1, overflow: TextOverflow.ellipsis),
                               subtitle: Text(
                                 '${record.mode.label} · ${record.source} · ${record.timestamp}',
                               ),
-                              trailing: Text(record.result ?? record.error ?? ''),
+                              trailing:
+                                  Text(record.result ?? record.error ?? ''),
                             ),
                           ),
                   ],
@@ -1378,7 +1579,9 @@ class _ReceiverDashboardState extends State<_ReceiverDashboard> {
               '${peer.role.label} · ${peer.address}:${peer.httpPort ?? 0} · ${peer.platformName}',
             ),
             trailing: Text(
-              DateTime.now().difference(peer.lastSeen).inSeconds < 3 ? '在线' : '较久未更新',
+              DateTime.now().difference(peer.lastSeen).inSeconds < 3
+                  ? '在线'
+                  : '较久未更新',
             ),
           ),
         )
@@ -1387,22 +1590,56 @@ class _ReceiverDashboardState extends State<_ReceiverDashboard> {
 }
 
 Future<String?> _resolveLocalAddress() async {
+  return _resolveLanAddress();
+}
+
+Future<String?> _resolveLanAddress() async {
   try {
     final interfaces = await NetworkInterface.list(
       includeLoopback: false,
       type: InternetAddressType.IPv4,
     );
+    String? fallback;
     for (final iface in interfaces) {
       for (final address in iface.addresses) {
-        if (!address.isLoopback && address.type == InternetAddressType.IPv4) {
-          return address.address;
+        if (address.isLoopback || address.type != InternetAddressType.IPv4) {
+          continue;
         }
+        final candidate = address.address;
+        if (_isLikelyLanAddress(candidate)) {
+          return candidate;
+        }
+        fallback ??= candidate;
       }
     }
+    return fallback;
   } catch (_) {
     return null;
   }
-  return null;
+}
+
+bool _isLikelyLanAddress(String address) {
+  if (address.startsWith('192.168.')) {
+    return true;
+  }
+  if (address.startsWith('10.')) {
+    return true;
+  }
+  if (address.startsWith('172.')) {
+    final parts = address.split('.');
+    if (parts.length >= 2) {
+      final second = int.tryParse(parts[1]);
+      return second != null && second >= 16 && second <= 31;
+    }
+  }
+  if (address.startsWith('100.')) {
+    final parts = address.split('.');
+    if (parts.length >= 2) {
+      final second = int.tryParse(parts[1]);
+      return second != null && second >= 64 && second <= 127;
+    }
+  }
+  return false;
 }
 
 extension<T> on List<T> {

@@ -9,7 +9,8 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-  mobile_scanner: ^5.2.3
+  mobile_scanner: ^7.2.0
+  path_provider: ^2.1.5
 
 dev_dependencies:
   flutter_test:

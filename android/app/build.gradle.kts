@@ -1,5 +1,7 @@
 import java.io.File
 import java.util.Properties
+import com.android.build.gradle.LibraryExtension
+import org.gradle.api.tasks.compile.JavaCompile
 
 plugins {
     id("com.android.application")
@@ -103,6 +105,8 @@ android {
             // TODO: Add your own signing config for the release build.
             // Signing with the debug keys for now, so `flutter run --release` works.
             signingConfig = signingConfigs.getByName("debug")
+            isMinifyEnabled = false
+            isShrinkResources = false
         }
     }
 }
@@ -115,15 +119,26 @@ dependencies {
     implementation(project(":mobile_scanner"))
 }
 
+project(":mobile_scanner").afterEvaluate {
+    extensions.findByType(LibraryExtension::class.java)
+        ?.buildTypes
+        ?.getByName("release")
+        ?.isMinifyEnabled = false
+}
+
 val generatedPluginRegistrant =
     layout.projectDirectory.file("src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java").asFile
 
-val patchGeneratedPluginRegistrant = tasks.register("patchGeneratedPluginRegistrant") {
-    doLast {
-        if (!generatedPluginRegistrant.exists()) return@doLast
+android.sourceSets.getByName("debug").jniLibs.srcDir(flutterEngineDebugDir)
+android.sourceSets.getByName("profile").jniLibs.srcDir(flutterEngineProfileDir)
+android.sourceSets.getByName("release").jniLibs.srcDir(flutterEngineReleaseDir)
+
+tasks.withType<JavaCompile>().configureEach {
+    doFirst {
+        if (!generatedPluginRegistrant.exists()) return@doFirst
 
         val original = generatedPluginRegistrant.readText()
-        if (!original.contains("dev.steenbakker.mobile_scanner.MobileScannerPlugin")) return@doLast
+        if (!original.contains("dev.steenbakker.mobile_scanner.MobileScannerPlugin")) return@doFirst
 
         val patched =
             original
@@ -156,14 +171,6 @@ val patchGeneratedPluginRegistrant = tasks.register("patchGeneratedPluginRegistr
             generatedPluginRegistrant.writeText(patched)
         }
     }
-}
-
-android.sourceSets.getByName("debug").jniLibs.srcDir(flutterEngineDebugDir)
-android.sourceSets.getByName("profile").jniLibs.srcDir(flutterEngineProfileDir)
-android.sourceSets.getByName("release").jniLibs.srcDir(flutterEngineReleaseDir)
-
-tasks.matching { it.name.endsWith("JavaWithJavac") && it.name.startsWith("compile") }.configureEach {
-    dependsOn(patchGeneratedPluginRegistrant)
 }
 
 tasks.matching { it.name == "mergeDebugJniLibFolders" }.configureEach {
