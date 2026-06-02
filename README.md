@@ -1,5 +1,7 @@
 # QCode Scanning Gun App
 
+English version first. For Chinese, see [README.zh.md](README.zh.md).
+
 LAN barcode scanner / receiver app built with Flutter.
 
 The app has two roles:
