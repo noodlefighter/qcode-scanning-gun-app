@@ -112,11 +112,59 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime:2.8.7")
     implementation("androidx.window:window-java:1.0.0")
     implementation("com.getkeepsafe.relinker:relinker:1.4.5")
+    implementation(project(":mobile_scanner"))
+}
+
+val generatedPluginRegistrant =
+    layout.projectDirectory.file("src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java").asFile
+
+val patchGeneratedPluginRegistrant = tasks.register("patchGeneratedPluginRegistrant") {
+    doLast {
+        if (!generatedPluginRegistrant.exists()) return@doLast
+
+        val original = generatedPluginRegistrant.readText()
+        if (!original.contains("dev.steenbakker.mobile_scanner.MobileScannerPlugin")) return@doLast
+
+        val patched =
+            original
+                .replace(
+                    "import io.flutter.embedding.engine.FlutterEngine;\n",
+                    "import io.flutter.embedding.engine.FlutterEngine;\nimport io.flutter.embedding.engine.plugins.FlutterPlugin;\n",
+                )
+                .replace(
+                    "      flutterEngine.getPlugins().add(new dev.steenbakker.mobile_scanner.MobileScannerPlugin());",
+                    """
+      FlutterPlugin plugin =
+          (FlutterPlugin)
+              Class.forName("dev.steenbakker.mobile_scanner.MobileScannerPlugin")
+                  .getDeclaredConstructor()
+                  .newInstance();
+      flutterEngine.getPlugins().add(plugin);
+                    """.trimIndent(),
+                )
+                .replace(
+                    "Log.e(TAG, \"Error registering plugin mobile_scanner, dev.steenbakker.mobile_scanner.MobileScannerPlugin\", e);",
+                    """
+      Log.e(
+          TAG,
+          "Error registering plugin mobile_scanner via reflection, dev.steenbakker.mobile_scanner.MobileScannerPlugin",
+          e);
+                    """.trimIndent(),
+                )
+
+        if (patched != original) {
+            generatedPluginRegistrant.writeText(patched)
+        }
+    }
 }
 
 android.sourceSets.getByName("debug").jniLibs.srcDir(flutterEngineDebugDir)
 android.sourceSets.getByName("profile").jniLibs.srcDir(flutterEngineProfileDir)
 android.sourceSets.getByName("release").jniLibs.srcDir(flutterEngineReleaseDir)
+
+tasks.matching { it.name.endsWith("JavaWithJavac") && it.name.startsWith("compile") }.configureEach {
+    dependsOn(patchGeneratedPluginRegistrant)
+}
 
 tasks.matching { it.name == "mergeDebugJniLibFolders" }.configureEach {
     dependsOn(prepareFlutterEngineDebugJniLibs)
